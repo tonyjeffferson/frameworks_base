@@ -52,6 +52,7 @@ import com.android.packageinstaller.common.EventResultPersister
 import com.android.packageinstaller.common.EventResultPersister.OutOfIdsException
 import com.android.packageinstaller.common.InstallEventReceiver
 import com.android.packageinstaller.common.PackageBundleHelper
+import com.android.packageinstaller.R
 import com.android.packageinstaller.v2.model.InstallAborted.Companion.ABORT_REASON_DONE
 import com.android.packageinstaller.v2.model.InstallAborted.Companion.ABORT_REASON_INTERNAL_ERROR
 import com.android.packageinstaller.v2.model.InstallAborted.Companion.ABORT_REASON_POLICY
@@ -134,6 +135,8 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
     private var originatingUidFromSessionInfo = Process.INVALID_UID
     private var callingPackage: String? = null
     private var sessionStager: SessionStager? = null
+    private var pendingObbPayload: StagedObbPayload? = null
+    private var obbSaveTransaction: ObbSaveTransaction? = null
     private lateinit var intent: Intent
     private lateinit var appOpRequestInfo: AppOpRequestInfo
     private lateinit var appSnippet: PackageUtil.AppSnippet
@@ -426,13 +429,14 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
 
             sessionStager = SessionStager(context, uri, intent.type, stagedSessionId)
             stagingJob = GlobalScope.launch(Dispatchers.Main) {
-                val stageResult = sessionStager!!.execute()
+                val stagingResult = sessionStager!!.execute()
 
-                if (stageResult.success) {
-                    if (stageResult.hasObb) {
+                if (stagingResult.staged) {
+                    if (stagingResult.hasObb) {
                         intent.putExtra(EXTRA_HAS_OBB, true)
-                        intent.putExtra(EXTRA_OBB_SIZE_BYTES, stageResult.obbSizeBytes)
+                        intent.putExtra(EXTRA_OBB_SIZE_BYTES, stagingResult.obbSizeBytes)
                     }
+                    pendingObbPayload = stagingResult.obbPayload
                     _stagingResult.value = InstallReady()
                 } else {
                     cleanupStagingSession()
@@ -443,7 +447,7 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
                             Intent.EXTRA_INSTALL_RESULT, PackageManager.INSTALL_FAILED_INVALID_APK
                         ),
                         activityResultCode = Activity.RESULT_FIRST_USER,
-                        errorDialogType = DLG_PACKAGE_ERROR
+                        errorDialogType = DLG_PACKAGE_ERROR,
                     )
                 }
             }
@@ -460,6 +464,8 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
     }
 
     private fun cleanupStagingSession() {
+        pendingObbPayload?.cleanup()
+        pendingObbPayload = null
         if (stagedSessionId > 0) {
             try {
                 packageInstaller.abandonSession(stagedSessionId)
@@ -500,6 +506,7 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
             if (PackageBundleHelper.isBundleMimeType(intent.type)) {
                 params.setSize(pfd.statSize)
             } else {
+                val isArchive = PackageArchiveStager.isArchiveUri(context, intent.data)
                 try {
                     val installInfo = packageInstaller.readInstallInfo(pfd, debugPathName, 0)
                     params.setAppPackageName(installInfo.packageName)
@@ -507,7 +514,7 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
                     params.setSize(installInfo.calculateInstalledSize(params, pfd))
                 } catch (e: PackageInstaller.PackageParsingException) {
                     Log.e(LOG_TAG, "Cannot parse package $debugPathName. Assuming defaults.", e)
-                    params.setSize(pfd.statSize)
+                    if (!isArchive) params.setSize(pfd.statSize)
                 } catch (e: IOException) {
                     Log.e(
                         LOG_TAG, "Cannot calculate installed size $debugPathName. " +
@@ -1160,6 +1167,38 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
             _installResult.value = InstallAborted(ABORT_REASON_INTERNAL_ERROR)
             return
         }
+        val obbPayload = pendingObbPayload
+        if (obbPayload != null) {
+            pendingObbPayload = null
+            _installResult.value = InstallInstalling(appSnippet, isAppUpdating)
+            GlobalScope.launch(Dispatchers.IO) {
+                try {
+                    val transaction = obbPayload.save(stagedSessionId)
+                    obbPayload.cleanup()
+                    withContext(Dispatchers.Main) {
+                        obbSaveTransaction = transaction
+                        commitStagedSession()
+                    }
+                } catch (e: Exception) {
+                    Log.e(LOG_TAG, "Could not save expansion files", e)
+                    obbPayload.cleanup()
+                    withContext(Dispatchers.Main) {
+                        setStageBasedOnResult(
+                            PackageInstaller.STATUS_FAILURE,
+                            PackageManager.INSTALL_FAILED_INTERNAL_ERROR,
+                            context.getString(R.string.install_failed_obb),
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        commitStagedSession()
+    }
+
+    private fun commitStagedSession() {
+        val uri = intent.data
         val installId: Int
         try {
             _installResult.value = InstallInstalling(appSnippet, isAppUpdating)
@@ -1242,6 +1281,15 @@ class InstallRepository(private val context: Context) : EventResultPersister.Eve
         legacyStatus: Int,
         message: String?,
     ) {
+        if (statusCode == PackageInstaller.STATUS_SUCCESS) {
+            obbSaveTransaction?.commit()
+        } else {
+            obbSaveTransaction?.rollback()
+        }
+        obbSaveTransaction = null
+        pendingObbPayload?.cleanup()
+        pendingObbPayload = null
+
         if (localLogv) {
             Log.i(
                 LOG_TAG, "Status code: $statusCode\n" +
