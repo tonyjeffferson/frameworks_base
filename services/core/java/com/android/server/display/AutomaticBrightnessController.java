@@ -720,6 +720,14 @@ public class AutomaticBrightnessController {
 
     private boolean setLightSensorEnabled(boolean enable) {
         if (enable) {
+            // Force a fresh registration whenever the sensor is being enabled:
+            // the listener may have gone stale (implicitly unregistered by the
+            // system during a doze/off cycle), which would otherwise leave
+            // auto-brightness frozen until the user toggles it manually.
+            if (mLightSensorEnabled) {
+                mSensorManager.unregisterListener(mLightSensorListener);
+                mLightSensorEnabled = false;
+            }
             if (!mLightSensorEnabled) {
                 mLightSensorEnabled = true;
                 mLightSensorEnableTime = mClock.uptimeMillis();
